@@ -2,13 +2,15 @@ import { describe, it } from "node:test";
 import assert from "node:assert/strict";
 import { Hono } from "hono";
 import { createHash, randomBytes } from "crypto";
-import { mountPasswordAuth } from "./auth.js";
+import { mountPasswordAuth, type MountAuthOptions } from "./auth.js";
 
-function setup(password = "test-password") {
+const delay = (ms: number) => new Promise((r) => setTimeout(r, ms));
+
+function setup(password = "test-password", options?: MountAuthOptions) {
     const app = new Hono();
     const baseUrl = "https://example.com";
-    const auth = mountPasswordAuth(app, baseUrl, password);
-    return { app, baseUrl, validateToken: auth.validateToken };
+    const auth = mountPasswordAuth(app, baseUrl, password, undefined, options);
+    return { app, baseUrl, validateToken: auth.validateToken, cleanup: auth.cleanup };
 }
 
 function generatePKCE() {
@@ -97,8 +99,10 @@ describe("OAuth Discovery", () => {
         const { app, baseUrl } = setup();
         const resp = await app.request("/.well-known/oauth-protected-resource");
         const body = (await resp.json()) as any;
-        assert.equal(body.resource, baseUrl);
+        // resource must include the /mcp path so strict clients accept it (RFC 9728)
+        assert.equal(body.resource, `${baseUrl}/mcp`);
         assert.deepEqual(body.authorization_servers, [baseUrl]);
+        assert.ok(body.scopes_supported.includes("offline_access"), "must advertise offline_access");
     });
 
     it("serves authorization server metadata with S256", async () => {
@@ -108,6 +112,8 @@ describe("OAuth Discovery", () => {
         assert.deepEqual(body.code_challenge_methods_supported, ["S256"]);
         assert.equal(body.token_endpoint, `${baseUrl}/oauth/token`);
         assert.equal(body.registration_endpoint, `${baseUrl}/oauth/register`);
+        // Without offline_access advertised, Claude never keeps a refresh token
+        assert.ok(body.scopes_supported.includes("offline_access"), "must advertise offline_access");
     });
 });
 
@@ -420,43 +426,84 @@ describe("Token Exchange", () => {
 });
 
 describe("Token Refresh", () => {
-    it("rotates tokens — old ones invalidated", async () => {
+    function refresh(app: Hono, refreshToken: string) {
+        return app.request("/oauth/token", {
+            method: "POST",
+            headers: { "Content-Type": "application/x-www-form-urlencoded" },
+            body: new URLSearchParams({ grant_type: "refresh_token", refresh_token: refreshToken }).toString(),
+        });
+    }
+
+    it("rotates to a new access + refresh token", async () => {
         const { app, validateToken } = setup();
         const tokens = await completeOAuthFlow(app, "test-password");
-
-        // Old token works
         assert.ok(validateToken(`Bearer ${tokens.access_token}`));
 
-        // Refresh
-        const refreshResp = await app.request("/oauth/token", {
-            method: "POST",
-            headers: { "Content-Type": "application/x-www-form-urlencoded" },
-            body: new URLSearchParams({
-                grant_type: "refresh_token",
-                refresh_token: tokens.refresh_token,
-            }).toString(),
-        });
-        assert.equal(refreshResp.status, 200);
-        const newTokens = (await refreshResp.json()) as any;
-        assert.ok(newTokens.access_token);
-        assert.notEqual(newTokens.access_token, tokens.access_token);
+        const resp = await refresh(app, tokens.refresh_token);
+        assert.equal(resp.status, 200);
+        const next = (await resp.json()) as any;
+        assert.ok(next.access_token);
+        assert.notEqual(next.access_token, tokens.access_token);
+        assert.notEqual(next.refresh_token, tokens.refresh_token);
+        assert.ok(validateToken(`Bearer ${next.access_token}`));
+    });
 
-        // Old token no longer works
-        assert.equal(validateToken(`Bearer ${tokens.access_token}`), false);
+    it("keeps the old access token valid until it expires (no premature revoke)", async () => {
+        // A concurrent in-flight request still using the old access token must
+        // not be cut off just because another surface refreshed.
+        const { app, validateToken } = setup();
+        const tokens = await completeOAuthFlow(app, "test-password");
+        await refresh(app, tokens.refresh_token);
+        assert.ok(validateToken(`Bearer ${tokens.access_token}`));
+    });
 
-        // New token works
-        assert.ok(validateToken(`Bearer ${newTokens.access_token}`));
+    it("replays the same successor when the old refresh token is reused within the grace window", async () => {
+        const { app } = setup(); // default 60s grace
+        const tokens = await completeOAuthFlow(app, "test-password");
 
-        // Old refresh token no longer works
-        const resp2 = await app.request("/oauth/token", {
-            method: "POST",
-            headers: { "Content-Type": "application/x-www-form-urlencoded" },
-            body: new URLSearchParams({
-                grant_type: "refresh_token",
-                refresh_token: tokens.refresh_token,
-            }).toString(),
-        });
-        assert.equal(resp2.status, 400);
+        const first = (await (await refresh(app, tokens.refresh_token)).json()) as any;
+        const second = (await (await refresh(app, tokens.refresh_token)).json()) as any;
+
+        // Idempotent: a concurrent refresh with the same token converges on the
+        // same successor pair instead of erroring or minting a divergent one.
+        assert.equal(second.access_token, first.access_token);
+        assert.equal(second.refresh_token, first.refresh_token);
+    });
+
+    it("rejects reuse of a rotated refresh token once the grace window has passed", async () => {
+        const { app } = setup("test-password", { refreshGraceMs: 0 });
+        const tokens = await completeOAuthFlow(app, "test-password");
+
+        assert.equal((await refresh(app, tokens.refresh_token)).status, 200);
+        await delay(5); // ensure wall-clock advances past the zero-length window
+
+        const reuse = await refresh(app, tokens.refresh_token);
+        assert.equal(reuse.status, 400);
+        assert.equal(((await reuse.json()) as any).error, "invalid_grant");
+    });
+
+    it("the new refresh token works for a subsequent rotation", async () => {
+        const { app } = setup();
+        const tokens = await completeOAuthFlow(app, "test-password");
+        const next = (await (await refresh(app, tokens.refresh_token)).json()) as any;
+        const third = await refresh(app, next.refresh_token);
+        assert.equal(third.status, 200);
+        assert.notEqual(((await third.json()) as any).access_token, next.access_token);
+    });
+
+    it("the reaper drops a superseded refresh token after its grace window", async () => {
+        const { app, cleanup } = setup("test-password", { refreshGraceMs: 0 });
+        const tokens = await completeOAuthFlow(app, "test-password");
+        assert.equal((await refresh(app, tokens.refresh_token)).status, 200);
+        await delay(5);
+        cleanup();
+        // Superseded token is gone entirely now — unknown, not just out-of-grace.
+        assert.equal((await refresh(app, tokens.refresh_token)).status, 400);
+    });
+
+    it("rejects an unknown refresh token", async () => {
+        const { app } = setup();
+        assert.equal((await refresh(app, "not-a-real-token")).status, 400);
     });
 });
 
