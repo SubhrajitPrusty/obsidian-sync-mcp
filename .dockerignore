@@ -1,8 +1,18 @@
-node_modules/
-.git/
-.github/
-*.md
-docker-compose.yml
+# Never ship host build artifacts or secrets into the image context.
+# NOTE: do NOT exclude src/stubs or lib/ — the tsup build needs them.
+node_modules
+dist
+.harness-tmp
+
+.git
+.github
+.gitmodules
+
 .env
-test/
-src/stubs/
+*.env
+credentials.env
+
+Dockerfile
+.dockerignore
+docker-compose.yml
+*.log
