@@ -31,7 +31,10 @@ const COUCHDB_PASSWORD = process.env.COUCHDB_PASSWORD;
 const COUCHDB_DATABASE = process.env.COUCHDB_DATABASE ?? "obsidian";
 const COUCHDB_PASSPHRASE = process.env.COUCHDB_PASSPHRASE || undefined;
 const COUCHDB_OBFUSCATE_PROPERTIES = process.env.COUCHDB_OBFUSCATE_PROPERTIES === "true";
-const VAULT_NAME = process.env.VAULT_NAME ?? "MyVault";
+// Empty by default: deep links then omit `?vault=` and resolve to whichever
+// vault is open on the device, so they work across machines where the same
+// synced vault has a different local name. Set VAULT_NAME to pin one name/ID.
+const VAULT_NAME = (process.env.VAULT_NAME ?? "").trim();
 const PORT = parseInt(process.env.PORT ?? "8787");
 const BASE_URL = process.env.BASE_URL ?? `http://localhost:${PORT}`;
 const AUTH_TOKEN = process.env.MCP_AUTH_TOKEN;
@@ -96,7 +99,7 @@ console.log("Vault ready.");
 
 // --- Per-vault data directory ---
 const baseDataDir = process.env.DATA_DIR ?? join(process.env.HOME ?? process.env.USERPROFILE ?? "/tmp", ".obsidian-mcp");
-const vaultId = createHash("sha256").update(VAULT_NAME).digest("hex").slice(0, 12);
+const vaultId = createHash("sha256").update(VAULT_NAME || "MyVault").digest("hex").slice(0, 12);
 const dataDir = join(baseDataDir, vaultId);
 
 // --- Search index ---

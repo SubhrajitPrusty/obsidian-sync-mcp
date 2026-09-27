@@ -1,5 +1,10 @@
 # Changelog
 
+## Unreleased
+
+### Fixes
+- Deep links are now portable across devices. `VAULT_NAME` defaults to empty, and when empty the `obsidian://open` links omit the `vault=` parameter so Obsidian opens the note in whichever vault is active on the device. Previously the links hard-coded `vault=<VAULT_NAME>` (default `MyVault`), which opened nothing on machines where the same synced vault has a different local name. Set `VAULT_NAME` to restore pinning a specific vault name/ID. The local search-index directory keeps its previous default location.
+
 ## 0.6.3
 
 ### Fixes

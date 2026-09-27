@@ -34,11 +34,13 @@ else
     DEPLOY_DIR="$(dirname "$0")/mcp-with-db"
 fi
 
-# Ask for vault name
+# Ask for vault name (optional — empty gives portable deep links that open in
+# whatever vault is active on the device, so leave blank if the same vault has
+# different local names across your machines)
 echo ""
-printf "Obsidian vault name (for deep links) [MyVault]: "
+printf "Obsidian vault name for deep links (blank = portable, recommended): "
 read -r VAULT_NAME
-VAULT_NAME="${VAULT_NAME:-MyVault}"
+VAULT_NAME="${VAULT_NAME:-}"
 
 # MCP auth token
 MCP_AUTH_TOKEN=$(openssl rand -hex 16)

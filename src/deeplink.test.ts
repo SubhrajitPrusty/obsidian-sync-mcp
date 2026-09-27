@@ -35,6 +35,27 @@ describe("makeDeepLink", () => {
         assert.equal(makeDeepLink("V", ""), "obsidian://open?vault=V&file=");
     });
 
+    it("omits vault param when vault name is empty (portable link)", () => {
+        assert.equal(
+            makeDeepLink("", "notes/hello.md"),
+            "obsidian://open?file=notes%2Fhello",
+        );
+    });
+
+    it("omits vault param when vault name is undefined", () => {
+        assert.equal(
+            makeDeepLink(undefined, "notes/hello.md"),
+            "obsidian://open?file=notes%2Fhello",
+        );
+    });
+
+    it("omits vault param when vault name is whitespace only", () => {
+        assert.equal(
+            makeDeepLink("   ", "notes/hello.md"),
+            "obsidian://open?file=notes%2Fhello",
+        );
+    });
+
     it("only strips trailing .md, not mid-path", () => {
         assert.equal(
             makeDeepLink("V", "my.md.backup/note.md"),
