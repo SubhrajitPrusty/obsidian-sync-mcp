@@ -34,6 +34,12 @@ interface TokenRecord {
     clientId: string;
     expiresAt: number;
     refreshExpiresAt: number;
+    // Set when this refresh token has been rotated. The token stays valid for a
+    // short grace window afterwards so concurrent clients that still hold it can
+    // replay the rotation instead of being knocked into a full re-auth.
+    supersededAt?: number;
+    // The refresh token minted by that rotation, used for idempotent replay.
+    successorRefreshToken?: string;
 }
 
 interface RegisteredClient {
@@ -45,10 +51,18 @@ interface RegisteredClient {
     createdAt?: number;
 }
 
-const TOKEN_EXPIRY_MS = 3600 * 1000; // 1 hour
+const DEFAULT_TOKEN_HOURS = 1;
 const DEFAULT_REFRESH_DAYS = 14;
-const REFRESH_EXPIRY_MS = (parseInt(process.env.MCP_REFRESH_DAYS ?? String(DEFAULT_REFRESH_DAYS)) || DEFAULT_REFRESH_DAYS) * 24 * 3600 * 1000;
+const DEFAULT_REFRESH_GRACE_SECONDS = 60;
 const MAX_FAILED_BEFORE_LOCKOUT = 5;
+
+// Read a non-negative numeric env var, falling back to `def` when unset or invalid.
+function numEnv(name: string, def: number): number {
+    const raw = process.env[name];
+    if (raw === undefined) return def;
+    const n = Number(raw);
+    return Number.isFinite(n) && n >= 0 ? n : def;
+}
 const BASE_LOCKOUT_MS = 5 * 1000; // 5 seconds, doubles each lockout
 const MAX_CLIENTS = 100;
 const MAX_PENDING = 100;
@@ -61,7 +75,27 @@ export interface AuthHandle {
     cleanup: () => void;
 }
 
-export function mountPasswordAuth(app: Hono, baseUrl: string, password: string, persistPath?: string): AuthHandle {
+export interface MountAuthOptions {
+    /** Path the MCP endpoint is mounted at; the OAuth `resource` must include it. Default "/mcp". */
+    mcpPath?: string;
+    /** Access-token lifetime in ms. Overrides MCP_TOKEN_HOURS. */
+    tokenTtlMs?: number;
+    /** Refresh-token lifetime in ms. Overrides MCP_REFRESH_DAYS. */
+    refreshExpiryMs?: number;
+    /** Grace window in ms during which a rotated refresh token is still honored. Overrides MCP_REFRESH_GRACE_SECONDS. */
+    refreshGraceMs?: number;
+}
+
+export function mountPasswordAuth(app: Hono, baseUrl: string, password: string, persistPath?: string, options: MountAuthOptions = {}): AuthHandle {
+    const mcpPath = options.mcpPath ?? "/mcp";
+    // RFC 9728: the resource identifier must match the connector URL exactly,
+    // including the /mcp path — a bare origin makes strict clients reject the
+    // metadata and fall back to non-persistent auth.
+    const resourceUrl = baseUrl.replace(/\/+$/, "") + mcpPath;
+    const TOKEN_EXPIRY_MS = options.tokenTtlMs ?? numEnv("MCP_TOKEN_HOURS", DEFAULT_TOKEN_HOURS) * 3600 * 1000;
+    const REFRESH_EXPIRY_MS = options.refreshExpiryMs ?? numEnv("MCP_REFRESH_DAYS", DEFAULT_REFRESH_DAYS) * 24 * 3600 * 1000;
+    const REFRESH_GRACE_MS = options.refreshGraceMs ?? numEnv("MCP_REFRESH_GRACE_SECONDS", DEFAULT_REFRESH_GRACE_SECONDS) * 1000;
+
     const pendingAuths = new Map<string, PendingAuth>();
     const csrfTokens = new Map<string, string>(); // code -> csrf token
     const tokens = new Map<string, TokenRecord>();
@@ -115,9 +149,9 @@ export function mountPasswordAuth(app: Hono, baseUrl: string, password: string, 
 
     app.get("/.well-known/oauth-protected-resource", (c) => {
         return c.json({
-            resource: baseUrl,
+            resource: resourceUrl,
             authorization_servers: [baseUrl],
-            scopes_supported: ["mcp"],
+            scopes_supported: ["mcp", "offline_access"],
         });
     });
 
@@ -131,7 +165,9 @@ export function mountPasswordAuth(app: Hono, baseUrl: string, password: string, 
             grant_types_supported: ["authorization_code", "refresh_token"],
             code_challenge_methods_supported: ["S256"],
             token_endpoint_auth_methods_supported: ["client_secret_post", "none"],
-            scopes_supported: ["mcp"],
+            // offline_access must be advertised or Claude never requests/keeps a
+            // refresh token, forcing a full re-auth on every access-token expiry.
+            scopes_supported: ["mcp", "offline_access"],
         });
     });
 
@@ -413,9 +449,32 @@ export function mountPasswordAuth(app: Hono, baseUrl: string, password: string, 
                 return c.json({ error: "invalid_grant", error_description: "Refresh token expired" }, 400);
             }
 
-            tokens.delete(old.accessToken);
-            refreshTokens.delete(refreshToken);
+            // Already rotated once. Claude web/desktop/mobile share a single
+            // connector credential and can refresh near-simultaneously; strict
+            // rotation (delete-on-use) would make the first refresh invalidate
+            // the token the others still hold, logging them all out at once.
+            // Within the grace window, replay the same successor pair so those
+            // concurrent refreshes converge instead of racing. Reuse after the
+            // window has elapsed is treated as a stale/leaked token and rejected.
+            if (old.supersededAt !== undefined) {
+                const successor = old.successorRefreshToken ? refreshTokens.get(old.successorRefreshToken) : undefined;
+                if (successor && Date.now() - old.supersededAt <= REFRESH_GRACE_MS) {
+                    console.log("Auth: /oauth/token refresh replayed within grace window.");
+                    return c.json({
+                        access_token: successor.accessToken,
+                        token_type: "Bearer",
+                        expires_in: Math.max(0, Math.floor((successor.expiresAt - Date.now()) / 1000)),
+                        refresh_token: successor.refreshToken,
+                    });
+                }
+                console.warn("Auth: /oauth/token refresh_token reused after grace window");
+                return c.json({ error: "invalid_grant" }, 400);
+            }
 
+            // First use: rotate. Keep the old refresh token (marked superseded)
+            // for the grace window rather than deleting it now, and leave the old
+            // access token to expire on its own so an in-flight request isn't cut
+            // off. The periodic reaper (cleanup) drops both once they lapse.
             const accessToken = randomBytes(32).toString("hex");
             const newRefreshToken = randomBytes(32).toString("hex");
             const record: TokenRecord = {
@@ -423,10 +482,13 @@ export function mountPasswordAuth(app: Hono, baseUrl: string, password: string, 
                 refreshToken: newRefreshToken,
                 clientId: old.clientId,
                 expiresAt: Date.now() + TOKEN_EXPIRY_MS,
-                refreshExpiresAt: old.refreshExpiresAt, // keep original expiry
+                refreshExpiresAt: old.refreshExpiresAt, // keep original expiry (no sliding)
             };
             tokens.set(accessToken, record);
             refreshTokens.set(newRefreshToken, record);
+
+            old.supersededAt = Date.now();
+            old.successorRefreshToken = newRefreshToken;
             await persist();
 
             return c.json({
@@ -461,7 +523,12 @@ export function mountPasswordAuth(app: Hono, baseUrl: string, password: string, 
         cleanup(): void {
             const now = Date.now();
             for (const [k, r] of tokens) { if (r.expiresAt <= now) tokens.delete(k); }
-            for (const [k, r] of refreshTokens) { if (r.refreshExpiresAt <= now) refreshTokens.delete(k); }
+            for (const [k, r] of refreshTokens) {
+                if (r.refreshExpiresAt <= now) { refreshTokens.delete(k); continue; }
+                // Drop rotated (superseded) refresh tokens once the grace window
+                // has elapsed; their successors carry the live session forward.
+                if (r.supersededAt !== undefined && now - r.supersededAt > REFRESH_GRACE_MS) refreshTokens.delete(k);
+            }
             // Registered clients are NOT evicted here: AI clients cache their
             // client_id indefinitely and retry it after token expiry, so
             // dropping a registration means "Unknown client" until the user

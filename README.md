@@ -210,7 +210,7 @@ Set `BASE_URL` to the tunnel URL when using authentication.
 | `move_note` | Move or rename a note — works across folders, creates destination folders automatically |
 | `get_note_metadata` | Get frontmatter, tags, outgoing links, backlinks, size, and timestamps — navigate the knowledge graph |
 
-Every tool response includes an [Obsidian deep link](https://help.obsidian.md/Extending+Obsidian/Obsidian+URI) (`obsidian://open?vault=...&file=...`) that works on Mac and iOS.
+Every tool response includes an [Obsidian deep link](https://help.obsidian.md/Extending+Obsidian/Obsidian+URI) (`obsidian://open?file=...`) that works on Mac and iOS. By default the link omits the `vault` parameter so it opens in whichever vault is active on the device — portable across machines where the same synced vault has a different local name. Set `VAULT_NAME` to pin a specific vault name or ID instead.
 
 > "Add a bullet point to my daily note." "Find my notes about the MCP server and fix the typo in the second one."
 
@@ -249,7 +249,7 @@ Without `MCP_AUTH_TOKEN`, the server runs without authentication — suitable fo
 | `COUCHDB_DATABASE` | CouchDB mode | `obsidian` | CouchDB database name |
 | `COUCHDB_PASSPHRASE` | CouchDB mode | — | LiveSync E2E encryption passphrase (must match plugin setting) |
 | `COUCHDB_OBFUSCATE_PROPERTIES` | CouchDB mode | `false` | Set to `true` if "Obfuscate Properties" is enabled in LiveSync (obfuscates file paths, sizes, dates in the database). For existing vaults the actual setting is auto-detected at startup; this value only decides the format for a brand-new empty database |
-| `VAULT_NAME` | Both | `MyVault` | Vault name (used for deep links and index storage) |
+| `VAULT_NAME` | Optional | _(empty)_ | Pin a vault name/ID in deep links. Leave empty (default) for portable `obsidian://open?file=...` links that resolve to whatever vault is open on the device — recommended when the same vault has different local names across machines |
 | `MCP_AUTH_TOKEN` | Optional | — | Password for authentication |
 | `BASE_URL` | Optional | `http://localhost:PORT` | Public URL (for OAuth callbacks when using a tunnel) |
 | `PORT` | Optional | `8787` | HTTP port |
