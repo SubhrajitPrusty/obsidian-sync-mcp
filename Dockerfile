@@ -1,3 +1,4 @@
+# syntax=docker/dockerfile:1
 # MCP server image — builds from source (multi-stage).
 #
 # The upstream Dockerfile only `COPY dist/ dist/`, assuming CI ran `npm run build`
@@ -7,8 +8,6 @@
 #
 # NOTE: the tsup build needs the vendored submodule at lib/livesync-commonlib.
 # Clone with `--recurse-submodules` (or run `git submodule update --init`) first.
-
-# syntax=docker/dockerfile:1
 
 # ---- Builder: compile TypeScript -> dist/ ----
 FROM node:22-slim AS builder
